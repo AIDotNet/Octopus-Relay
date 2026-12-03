@@ -121,57 +121,80 @@ public sealed class StunServer(ServerSettings settings, ILogger<StunServer> logg
     /// </summary>
     public static byte[]? TryBuildBindingResponse(ReadOnlySpan<byte> request, IPEndPoint remote)
     {
+        Span<byte> packet = stackalloc byte[MaxResponseBytes];
+        return TryWriteBindingResponse(request, remote, packet, out var written)
+            ? packet[..written].ToArray()
+            : null;
+    }
+
+    private const int MaxResponseBytes = 20 + 4 + 4 + 16;
+
+    /// <summary>Zero-allocation RFC 5389 STUN Binding Response writer.</summary>
+    public static bool TryWriteBindingResponse(ReadOnlySpan<byte> request, IPEndPoint remote, Span<byte> destination, out int bytesWritten)
+    {
+        bytesWritten = 0;
         if (request.Length < 20)
         {
-            return null;
+            return false;
         }
 
         var messageType = BinaryPrimitives.ReadUInt16BigEndian(request[..2]);
         if (messageType != BindingRequestType)
         {
-            return null;
+            return false;
         }
 
         var messageLength = BinaryPrimitives.ReadUInt16BigEndian(request.Slice(2, 2));
         if ((messageLength & 0x03) != 0 || 20 + messageLength > request.Length)
         {
-            return null;
+            return false;
         }
 
         if (BinaryPrimitives.ReadUInt32BigEndian(request.Slice(4, 4)) != MagicCookie)
         {
-            return null;
+            return false;
         }
 
         var ip = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
         var isV6 = ip.AddressFamily == AddressFamily.InterNetworkV6;
-        var addrBytes = ip.GetAddressBytes();
-        var attrValueLen = 4 + addrBytes.Length;
-        var packet = new byte[20 + 4 + attrValueLen];
-
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(0, 2), BindingResponseType);
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2, 2), (ushort)(4 + attrValueLen));
-        BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(4, 4), MagicCookie);
-        request.Slice(8, 12).CopyTo(packet.AsSpan(8, 12));
-
-        // Attribute: XOR-MAPPED-ADDRESS (0x0020)
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(20, 2), AttrXorMappedAddress);
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(22, 2), (ushort)attrValueLen);
-        packet[24] = 0;
-        packet[25] = isV6 ? (byte)0x02 : (byte)0x01;
-        var xPort = (ushort)(remote.Port ^ (int)(MagicCookie >> 16));
-        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(26, 2), xPort);
-        for (var i = 0; i < addrBytes.Length; i++)
+        Span<byte> addrBytes = stackalloc byte[16];
+        if (!ip.TryWriteBytes(addrBytes, out var addrLen))
         {
-            packet[28 + i] = (byte)(addrBytes[i] ^ packet[4 + i]);
+            return false;
         }
 
-        return packet;
+        var attrValueLen = 4 + addrLen;
+        var totalLen = 20 + 4 + attrValueLen;
+        if (destination.Length < totalLen)
+        {
+            return false;
+        }
+
+        BinaryPrimitives.WriteUInt16BigEndian(destination[..2], BindingResponseType);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(2, 2), (ushort)(4 + attrValueLen));
+        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(4, 4), MagicCookie);
+        request.Slice(8, 12).CopyTo(destination.Slice(8, 12));
+
+        // Attribute: XOR-MAPPED-ADDRESS (0x0020)
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(20, 2), AttrXorMappedAddress);
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(22, 2), (ushort)attrValueLen);
+        destination[24] = 0;
+        destination[25] = isV6 ? (byte)0x02 : (byte)0x01;
+        var xPort = (ushort)(remote.Port ^ (int)(MagicCookie >> 16));
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(26, 2), xPort);
+        for (var i = 0; i < addrLen; i++)
+        {
+            destination[28 + i] = (byte)(addrBytes[i] ^ destination[4 + i]);
+        }
+
+        bytesWritten = totalLen;
+        return true;
     }
 
     private async Task ReceiveLoopAsync(Socket socket, CancellationToken cancellationToken)
     {
         var buffer = new byte[MaxDatagramBytes];
+        var responseBuffer = new byte[MaxResponseBytes];
         EndPoint anyRemote = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
 
         while (!cancellationToken.IsCancellationRequested)
@@ -179,7 +202,7 @@ public sealed class StunServer(ServerSettings settings, ILogger<StunServer> logg
             SocketReceiveFromResult received;
             try
             {
-                received = await socket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, cancellationToken).ConfigureAwait(false);
+                received = await socket.ReceiveFromAsync(buffer.AsMemory(), SocketFlags.None, anyRemote, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -199,15 +222,14 @@ public sealed class StunServer(ServerSettings settings, ILogger<StunServer> logg
                 continue;
             }
 
-            var response = TryBuildBindingResponse(buffer.AsSpan(0, received.ReceivedBytes), remote);
-            if (response is null)
+            if (!TryWriteBindingResponse(buffer.AsSpan(0, received.ReceivedBytes), remote, responseBuffer, out var responseLength))
             {
                 continue;
             }
 
             try
             {
-                await socket.SendToAsync(response, SocketFlags.None, remote, cancellationToken).ConfigureAwait(false);
+                await socket.SendToAsync(responseBuffer.AsMemory(0, responseLength), SocketFlags.None, remote, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException or OperationCanceledException)
             {

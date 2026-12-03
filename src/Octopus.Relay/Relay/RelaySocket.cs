@@ -7,15 +7,15 @@ using System.Runtime.Versioning;
 namespace Octopus.Relay.Relay;
 
 /// <summary>One end of a relay tunnel (either a WebSocket or a length-prefixed QUIC stream).</summary>
-internal interface ITunnelEnd
+internal closed class TunnelEnd
 {
-    Task CloseAsync(WebSocketCloseStatus status, string description, bool drain);
+    public abstract Task CloseAsync(WebSocketCloseStatus status, string description, bool drain);
 
-    void Abort();
+    public abstract void Abort();
 }
 
 /// <summary>Serializes writes and close frames on a single WebSocket.</summary>
-internal sealed class RelaySocket(WebSocket socket) : ITunnelEnd
+internal sealed class RelaySocket(WebSocket socket) : TunnelEnd
 {
     internal static readonly TimeSpan CloseGrace = TimeSpan.FromSeconds(2);
 
@@ -26,7 +26,11 @@ internal sealed class RelaySocket(WebSocket socket) : ITunnelEnd
 
     public async ValueTask<bool> SendAsync(ReadOnlyMemory<byte> data, WebSocketMessageType type, bool endOfMessage, CancellationToken cancellationToken)
     {
-        await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!_send.Wait(0))
+        {
+            await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             if (_closing || socket.State != WebSocketState.Open)
@@ -43,7 +47,7 @@ internal sealed class RelaySocket(WebSocket socket) : ITunnelEnd
         }
     }
 
-    public async Task CloseAsync(WebSocketCloseStatus status, string description, bool drain)
+    public override async Task CloseAsync(WebSocketCloseStatus status, string description, bool drain)
     {
         _closing = true;
         try
@@ -75,7 +79,7 @@ internal sealed class RelaySocket(WebSocket socket) : ITunnelEnd
         }
     }
 
-    public void Abort()
+    public override void Abort()
     {
         try
         {
@@ -94,9 +98,10 @@ internal sealed class RelaySocket(WebSocket socket) : ITunnelEnd
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 [SupportedOSPlatform("macos")]
-internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream) : ITunnelEnd
+internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream) : TunnelEnd
 {
     internal const int MaxMessageBytes = 2 * 1024 * 1024;
+    private const int CombinedWriteThreshold = 64 * 1024;
     private readonly SemaphoreSlim _send = new(1, 1);
     private volatile bool _closing;
 
@@ -104,7 +109,11 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
 
     public async ValueTask<bool> WriteRawAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
-        await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!_send.Wait(0))
+        {
+            await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             if (_closing)
@@ -123,7 +132,11 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
 
     public async ValueTask<bool> WriteFramedMessageAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
-        await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!_send.Wait(0))
+        {
+            await _send.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             if (_closing)
@@ -131,14 +144,7 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
                 return false;
             }
 
-            var header = new byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
-            await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-            if (!payload.IsEmpty)
-            {
-                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            }
-
+            await WriteFramedAsync(stream, payload, cancellationToken).ConfigureAwait(false);
             return true;
         }
         finally
@@ -149,16 +155,10 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
 
     public static async ValueTask<byte[]?> ReadFramedMessageAsync(Stream stream, int maxBytes, CancellationToken cancellationToken)
     {
-        var header = new byte[4];
-        if (!await ReadExactAsync(stream, header, cancellationToken).ConfigureAwait(false))
+        var (buffer, length) = await ReadFramedMessagePooledAsync(stream, maxBytes, cancellationToken).ConfigureAwait(false);
+        if (length < 0)
         {
             return null;
-        }
-
-        var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length < 0 || length > maxBytes)
-        {
-            throw new IOException($"QUIC tunnel message length {length} is out of bounds.");
         }
 
         if (length == 0)
@@ -166,26 +166,92 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
             return [];
         }
 
-        var payload = new byte[length];
-        if (!await ReadExactAsync(stream, payload, cancellationToken).ConfigureAwait(false))
+        try
         {
-            return null;
+            return buffer!.AsSpan(0, length).ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer!);
+        }
+    }
+
+    internal static async ValueTask<(byte[]? Buffer, int Length)> ReadFramedMessagePooledAsync(Stream stream, int maxBytes, CancellationToken cancellationToken)
+    {
+        var header = ArrayPool<byte>.Shared.Rent(4);
+        int length;
+        try
+        {
+            if (!await ReadExactAsync(stream, header.AsMemory(0, 4), cancellationToken).ConfigureAwait(false))
+            {
+                return (null, -1);
+            }
+
+            length = BinaryPrimitives.ReadInt32LittleEndian(header);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
         }
 
-        return payload;
+        if (length < 0 || length > maxBytes)
+        {
+            throw new IOException($"QUIC tunnel message length {length} is out of bounds.");
+        }
+
+        if (length == 0)
+        {
+            return (null, 0);
+        }
+
+        var payload = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            if (!await ReadExactAsync(stream, payload.AsMemory(0, length), cancellationToken).ConfigureAwait(false))
+            {
+                ArrayPool<byte>.Shared.Return(payload);
+                return (null, -1);
+            }
+
+            return (payload, length);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(payload);
+            throw;
+        }
     }
 
     public static async ValueTask WriteFramedAsync(Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
+        if (payload.Length <= CombinedWriteThreshold)
+        {
+            var total = 4 + payload.Length;
+            var combined = ArrayPool<byte>.Shared.Rent(total);
+            try
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(combined, payload.Length);
+                if (!payload.IsEmpty)
+                {
+                    payload.Span.CopyTo(combined.AsSpan(4));
+                }
+
+                await stream.WriteAsync(combined.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(combined);
+            }
+
+            return;
+        }
+
         var header = ArrayPool<byte>.Shared.Rent(4);
         try
         {
             BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
             await stream.WriteAsync(header.AsMemory(0, 4), cancellationToken).ConfigureAwait(false);
-            if (!payload.IsEmpty)
-            {
-                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            }
+            await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -210,7 +276,7 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
         return true;
     }
 
-    public async Task CloseAsync(WebSocketCloseStatus status, string description, bool drain)
+    public override async Task CloseAsync(WebSocketCloseStatus status, string description, bool drain)
     {
         _closing = true;
         try
@@ -234,7 +300,7 @@ internal sealed class QuicTunnelEnd(QuicConnection connection, QuicStream stream
         await DisposeQuietlyAsync().ConfigureAwait(false);
     }
 
-    public void Abort()
+    public override void Abort()
     {
         _closing = true;
         try

@@ -13,8 +13,8 @@ internal sealed class Tunnel(string id, string accountId, string hostDeviceId, s
 
     public bool HostTaken;
     public bool DeviceTaken;
-    public ITunnelEnd? Host;
-    public ITunnelEnd? Device;
+    public TunnelEnd? Host;
+    public TunnelEnd? Device;
     public bool Paired;
     public bool Closed;
 

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
@@ -37,7 +38,7 @@ public sealed class AccessTokens(byte[] serverSecret, TimeProvider time)
             issued = revokedAt + 1;
         }
 
-        using var buffer = new MemoryStream();
+        using var buffer = new MemoryStream(128);
         using (var json = new Utf8JsonWriter(buffer))
         {
             json.WriteStartObject();
@@ -48,8 +49,13 @@ public sealed class AccessTokens(byte[] serverSecret, TimeProvider time)
             json.WriteEndObject();
         }
 
-        var payload = Base64Url.EncodeToString(buffer.ToArray());
-        return Prefix + payload + "." + Base64Url.EncodeToString(Sign(payload));
+        var jsonSpan = buffer.TryGetBuffer(out var seg)
+            ? seg.AsSpan(0, (int)buffer.Length)
+            : buffer.ToArray().AsSpan();
+        var payload = Base64Url.EncodeToString(jsonSpan);
+        Span<byte> mac = stackalloc byte[HMACSHA256.HashSizeInBytes];
+        SignPayload(payload, mac);
+        return $"{Prefix}{payload}.{Base64Url.EncodeToString(mac)}";
     }
 
     public bool TryValidate(string? token, out AccessGrant grant)
@@ -60,42 +66,125 @@ public sealed class AccessTokens(byte[] serverSecret, TimeProvider time)
             return false;
         }
 
-        var dot = token.IndexOf('.', Prefix.Length);
-        if (dot < 0 || token.IndexOf('.', dot + 1) >= 0)
+        var span = token.AsSpan();
+        var dot = span[Prefix.Length..].IndexOf('.');
+        if (dot < 0)
         {
             return false;
         }
 
-        var payload = token[Prefix.Length..dot];
+        dot += Prefix.Length;
+        var macChars = span[(dot + 1)..];
+        if (macChars.Contains('.'))
+        {
+            return false;
+        }
+
+        var signedChars = span[..dot];
+        Span<byte> signedBytes = stackalloc byte[MaxLength];
+        if (Ascii.FromUtf16(signedChars, signedBytes, out var signedByteCount) != OperationStatus.Done)
+        {
+            return false;
+        }
+
+        Span<byte> expectedMac = stackalloc byte[HMACSHA256.HashSizeInBytes];
+        HMACSHA256.TryHashData(_key, signedBytes[..signedByteCount], expectedMac, out _);
+
         Span<byte> mac = stackalloc byte[HMACSHA256.HashSizeInBytes + 4];
-        if (!Base64Url.TryDecodeFromChars(token.AsSpan(dot + 1), mac, out var macLength)
-            || !Secrets.FixedTimeEquals(mac[..macLength], Sign(payload)))
+        if (!Base64Url.TryDecodeFromChars(macChars, mac, out var macLength)
+            || !Secrets.FixedTimeEquals(mac[..macLength], expectedMac))
+        {
+            return false;
+        }
+
+        Span<byte> payloadBytes = stackalloc byte[MaxLength];
+        if (!Base64Url.TryDecodeFromChars(span[Prefix.Length..dot], payloadBytes, out var payloadByteCount))
         {
             return false;
         }
 
         try
         {
-            using var json = JsonDocument.Parse(Base64Url.DecodeFromChars(payload));
-            var root = json.RootElement;
-            var accountId = root.GetProperty("a").GetString();
-            var deviceId = root.GetProperty("d").GetString();
-            var issued = root.GetProperty("i").GetInt64();
-            var expires = root.GetProperty("e").GetInt64();
-            if (accountId is null || deviceId is null || expires <= time.GetUtcNow().ToUnixTimeSeconds())
+            var reader = new Utf8JsonReader(payloadBytes[..payloadByteCount]);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
                 return false;
             }
 
-            if (_revoked.TryGetValue(deviceId, out var revokedAt) && issued <= revokedAt)
+            string? accountId = null;
+            string? deviceId = null;
+            long? issued = null;
+            long? expires = null;
+
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                {
+                    return false;
+                }
+
+                if (reader.ValueTextEquals("a"u8))
+                {
+                    if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+                    {
+                        return false;
+                    }
+
+                    accountId = reader.GetString();
+                }
+                else if (reader.ValueTextEquals("d"u8))
+                {
+                    if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+                    {
+                        return false;
+                    }
+
+                    deviceId = reader.GetString();
+                }
+                else if (reader.ValueTextEquals("i"u8))
+                {
+                    if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetInt64(out var i))
+                    {
+                        return false;
+                    }
+
+                    issued = i;
+                }
+                else if (reader.ValueTextEquals("e"u8))
+                {
+                    if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetInt64(out var e))
+                    {
+                        return false;
+                    }
+
+                    expires = e;
+                }
+                else
+                {
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
+                    reader.Skip();
+                }
+            }
+
+            if (accountId is null || deviceId is null || issued is null || expires is null
+                || expires.Value <= time.GetUtcNow().ToUnixTimeSeconds())
             {
                 return false;
             }
 
-            grant = new AccessGrant(accountId, deviceId, issued);
+            if (_revoked.TryGetValue(deviceId, out var revokedAt) && issued.Value <= revokedAt)
+            {
+                return false;
+            }
+
+            grant = new AccessGrant(accountId, deviceId, issued.Value);
             return true;
         }
-        catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidOperationException)
+        catch (JsonException)
         {
             return false;
         }
@@ -131,8 +220,25 @@ public sealed class AccessTokens(byte[] serverSecret, TimeProvider time)
         }
     }
 
-    private byte[] Sign(string payload)
+    private void SignPayload(string payload, Span<byte> destination)
     {
-        return HMACSHA256.HashData(_key, Encoding.ASCII.GetBytes(Prefix + payload));
+        var length = Prefix.Length + payload.Length;
+        byte[]? rented = null;
+        Span<byte> input = length <= 512
+            ? stackalloc byte[512]
+            : (rented = ArrayPool<byte>.Shared.Rent(length));
+        try
+        {
+            "oa1."u8.CopyTo(input);
+            Encoding.ASCII.GetBytes(payload, input[Prefix.Length..]);
+            HMACSHA256.TryHashData(_key, input[..length], destination, out _);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 }

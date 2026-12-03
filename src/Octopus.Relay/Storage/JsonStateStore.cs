@@ -25,9 +25,14 @@ public sealed class JsonStateStore : IDisposable
     private readonly string? _statePath;
     private readonly TimeProvider _time;
     private readonly Lock _gate = new();
+    private readonly Lock _diskGate = new();
+    private readonly Dictionary<string, DeviceRecord> _devicesById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, WebSessionRecord> _sessionsByHash = new(StringComparer.Ordinal);
     private readonly Timer? _usageTimer;
 
     private RelayStateDocument _state = new();
+    private long _stateVersion;
+    private long _persistedVersion;
     private bool _usageDirty;
     private bool _disposed;
 
@@ -38,6 +43,7 @@ public sealed class JsonStateStore : IDisposable
         _statePath = _dataDirectory is null ? null : Path.Combine(_dataDirectory, "state.json");
         _time = time;
         _state = LoadOrCreate(defaultOwnerName);
+        RebuildIndexesLocked();
         if (_statePath is not null)
         {
             _usageTimer = new Timer(_ => FlushUsageIfDirty(), null, UsageFlushInterval, UsageFlushInterval);
@@ -84,12 +90,16 @@ public sealed class JsonStateStore : IDisposable
 
     public OwnerProfile UpdateOwner(Action<OwnerProfile> mutate)
     {
+        OwnerProfile snapshot;
         lock (_gate)
         {
             mutate(_state.Owner);
-            PersistLocked();
-            return CloneOwner(_state.Owner);
+            _stateVersion++;
+            snapshot = CloneOwner(_state.Owner);
         }
+
+        Persist();
+        return snapshot;
     }
 
     public DeviceRecord? GetDevice(string deviceId)
@@ -97,8 +107,7 @@ public sealed class JsonStateStore : IDisposable
         var now = _time.GetUtcNow();
         lock (_gate)
         {
-            var device = _state.Devices.FirstOrDefault(d => d.Id == deviceId);
-            if (device is null || device.ExpiresAt <= now)
+            if (!_devicesById.TryGetValue(deviceId, out var device) || device.ExpiresAt <= now)
             {
                 return null;
             }
@@ -125,34 +134,54 @@ public sealed class JsonStateStore : IDisposable
     public RegisterDeviceStatus RegisterDevice(DeviceRecord device, int maxDevices)
     {
         var now = _time.GetUtcNow();
+        RegisterDeviceStatus status;
         lock (_gate)
         {
-            _state.Devices.RemoveAll(d => d.ExpiresAt <= now);
-            var existingIndex = _state.Devices.FindIndex(d => d.Id == device.Id);
-            if (existingIndex >= 0)
+            if (_state.Devices.RemoveAll(d => d.ExpiresAt <= now) > 0)
             {
-                _state.Devices[existingIndex] = device.Clone();
-                PersistLocked();
-                return RegisterDeviceStatus.Replaced;
+                RebuildDeviceIndexLocked();
             }
 
-            if (maxDevices > 0 && _state.Devices.Count >= maxDevices)
+            if (_devicesById.TryGetValue(device.Id, out var existing))
+            {
+                var replacement = device.Clone();
+                var existingIndex = _state.Devices.IndexOf(existing);
+                if (existingIndex >= 0)
+                {
+                    _state.Devices[existingIndex] = replacement;
+                }
+                else
+                {
+                    _state.Devices.Add(replacement);
+                }
+
+                _devicesById[replacement.Id] = replacement;
+                _stateVersion++;
+                status = RegisterDeviceStatus.Replaced;
+            }
+            else if (maxDevices > 0 && _state.Devices.Count >= maxDevices)
             {
                 return RegisterDeviceStatus.LimitReached;
             }
-
-            _state.Devices.Add(device.Clone());
-            PersistLocked();
-            return RegisterDeviceStatus.Added;
+            else
+            {
+                var added = device.Clone();
+                _state.Devices.Add(added);
+                _devicesById[added.Id] = added;
+                _stateVersion++;
+                status = RegisterDeviceStatus.Added;
+            }
         }
+
+        Persist();
+        return status;
     }
 
     public bool RotateRefresh(string deviceId, string expectedHash, bool expectedIsCurrent, string newHash, DateTimeOffset now, DateTimeOffset expiresAt, string? ip)
     {
         lock (_gate)
         {
-            var device = _state.Devices.FirstOrDefault(d => d.Id == deviceId);
-            if (device is null || device.ExpiresAt <= now)
+            if (!_devicesById.TryGetValue(deviceId, out var device) || device.ExpiresAt <= now)
             {
                 return false;
             }
@@ -185,22 +214,23 @@ public sealed class JsonStateStore : IDisposable
                 device.LastIp = ip;
             }
 
-            PersistLocked();
-            return true;
+            _stateVersion++;
         }
+
+        Persist();
+        return true;
     }
 
     public void TouchDevice(string deviceId, string? name, string? ip, DateTimeOffset now)
     {
+        var changed = false;
         lock (_gate)
         {
-            var device = _state.Devices.FirstOrDefault(d => d.Id == deviceId);
-            if (device is null || device.ExpiresAt <= now)
+            if (!_devicesById.TryGetValue(deviceId, out var device) || device.ExpiresAt <= now)
             {
                 return;
             }
 
-            var changed = false;
             if (name is not null && !string.Equals(device.Name, name, StringComparison.Ordinal))
             {
                 device.Name = name;
@@ -221,38 +251,56 @@ public sealed class JsonStateStore : IDisposable
 
             if (changed)
             {
-                PersistLocked();
+                _stateVersion++;
             }
+        }
+
+        if (changed)
+        {
+            Persist();
         }
     }
 
     public bool DeleteDevice(string deviceId)
     {
+        bool removed;
         lock (_gate)
         {
-            var removed = _state.Devices.RemoveAll(d => d.Id == deviceId) > 0;
+            removed = _devicesById.Remove(deviceId) | (_state.Devices.RemoveAll(d => d.Id == deviceId) > 0);
             if (removed)
             {
-                PersistLocked();
+                _stateVersion++;
             }
-
-            return removed;
         }
+
+        if (removed)
+        {
+            Persist();
+        }
+
+        return removed;
     }
 
     public IReadOnlyList<string> DeleteAllDevices()
     {
+        List<string> ids;
         lock (_gate)
         {
-            var ids = _state.Devices.Select(d => d.Id).ToList();
+            ids = _state.Devices.Select(d => d.Id).ToList();
             if (ids.Count > 0)
             {
                 _state.Devices.Clear();
-                PersistLocked();
+                _devicesById.Clear();
+                _stateVersion++;
             }
-
-            return ids;
         }
+
+        if (ids.Count > 0)
+        {
+            Persist();
+        }
+
+        return ids;
     }
 
     public void AddWebSession(WebSessionRecord session)
@@ -269,8 +317,11 @@ public sealed class JsonStateStore : IDisposable
                 _state.WebSessions.RemoveRange(32, _state.WebSessions.Count - 32);
             }
 
-            PersistLocked();
+            RebuildSessionIndexLocked();
+            _stateVersion++;
         }
+
+        Persist();
     }
 
     public WebSessionRecord? GetWebSession(string tokenHash)
@@ -278,8 +329,7 @@ public sealed class JsonStateStore : IDisposable
         var now = _time.GetUtcNow();
         lock (_gate)
         {
-            var session = _state.WebSessions.FirstOrDefault(s => string.Equals(s.TokenHash, tokenHash, StringComparison.Ordinal));
-            if (session is null || session.ExpiresAt <= now)
+            if (!_sessionsByHash.TryGetValue(tokenHash, out var session) || session.ExpiresAt <= now)
             {
                 return null;
             }
@@ -298,40 +348,59 @@ public sealed class JsonStateStore : IDisposable
 
     public void TouchWebSession(string tokenHash, DateTimeOffset lastSeenAt, DateTimeOffset expiresAt)
     {
+        var updated = false;
         lock (_gate)
         {
-            var session = _state.WebSessions.FirstOrDefault(s => string.Equals(s.TokenHash, tokenHash, StringComparison.Ordinal));
-            if (session is null)
+            if (_sessionsByHash.TryGetValue(tokenHash, out var session))
             {
-                return;
+                session.LastSeenAt = lastSeenAt;
+                session.ExpiresAt = expiresAt;
+                _stateVersion++;
+                updated = true;
             }
+        }
 
-            session.LastSeenAt = lastSeenAt;
-            session.ExpiresAt = expiresAt;
-            PersistLocked();
+        if (updated)
+        {
+            Persist();
         }
     }
 
     public void DeleteWebSession(string tokenHash)
     {
+        var removed = false;
         lock (_gate)
         {
-            if (_state.WebSessions.RemoveAll(s => string.Equals(s.TokenHash, tokenHash, StringComparison.Ordinal)) > 0)
+            if (_sessionsByHash.Remove(tokenHash) | (_state.WebSessions.RemoveAll(s => string.Equals(s.TokenHash, tokenHash, StringComparison.Ordinal)) > 0))
             {
-                PersistLocked();
+                _stateVersion++;
+                removed = true;
             }
+        }
+
+        if (removed)
+        {
+            Persist();
         }
     }
 
     public void DeleteAllWebSessions()
     {
+        var removed = false;
         lock (_gate)
         {
             if (_state.WebSessions.Count > 0)
             {
                 _state.WebSessions.Clear();
-                PersistLocked();
+                _sessionsByHash.Clear();
+                _stateVersion++;
+                removed = true;
             }
+        }
+
+        if (removed)
+        {
+            Persist();
         }
     }
 
@@ -356,13 +425,7 @@ public sealed class JsonStateStore : IDisposable
 
     public void Flush()
     {
-        lock (_gate)
-        {
-            if (_usageDirty)
-            {
-                PersistLocked();
-            }
-        }
+        Persist();
     }
 
     public void Dispose()
@@ -386,6 +449,30 @@ public sealed class JsonStateStore : IDisposable
         catch (Exception)
         {
             // Next write or shutdown retries.
+        }
+    }
+
+    private void RebuildIndexesLocked()
+    {
+        RebuildDeviceIndexLocked();
+        RebuildSessionIndexLocked();
+    }
+
+    private void RebuildDeviceIndexLocked()
+    {
+        _devicesById.Clear();
+        foreach (var device in _state.Devices)
+        {
+            _devicesById[device.Id] = device;
+        }
+    }
+
+    private void RebuildSessionIndexLocked()
+    {
+        _sessionsByHash.Clear();
+        foreach (var session in _state.WebSessions)
+        {
+            _sessionsByHash[session.TokenHash] = session;
         }
     }
 
@@ -431,22 +518,41 @@ public sealed class JsonStateStore : IDisposable
         if (_statePath is not null)
         {
             _state = fresh;
-            PersistLocked();
+            _stateVersion++;
+            Persist();
         }
 
         return fresh;
     }
 
-    private void PersistLocked()
+    private void Persist()
     {
-        _usageDirty = false;
         if (_statePath is null)
         {
             return;
         }
 
-        var json = JsonSerializer.SerializeToUtf8Bytes(_state, StateJsonContext.Default.RelayStateDocument);
-        WriteAtomicBytes(_statePath, json);
+        // Serialize disk writes on _diskGate while holding _gate only for the in-memory JSON snapshot,
+        // so concurrent reads never stall on fsync and rapid writes coalesce without stale overwrites.
+        lock (_diskGate)
+        {
+            byte[] json;
+            long version;
+            lock (_gate)
+            {
+                if (_stateVersion == _persistedVersion && !_usageDirty)
+                {
+                    return;
+                }
+
+                _usageDirty = false;
+                version = _stateVersion;
+                json = JsonSerializer.SerializeToUtf8Bytes(_state, StateJsonContext.Default.RelayStateDocument);
+            }
+
+            WriteAtomicBytes(_statePath, json);
+            _persistedVersion = version;
+        }
     }
 
     private static OwnerProfile CloneOwner(OwnerProfile owner) => new()

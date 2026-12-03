@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.WebSockets;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
@@ -11,7 +12,7 @@ namespace Octopus.Relay.Relay;
 /// Manages online hosts and end-to-end encrypted binary tunnels.
 /// The hub never inspects application payloads; it only pairs authenticated ends and forwards frames verbatim.
 /// </summary>
-public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
+public sealed class RelayHub(RelayOptions options, IRelayUsage usage) : IDisposable
 {
     internal const int UsageFlushBytes = 1024 * 1024;
 
@@ -23,6 +24,9 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
     private readonly Lock _gate = new();
     private readonly Dictionary<string, HostConnection> _hosts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Tunnel> _tunnels = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _tunnelCountsByHost = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _shutdown = new();
+    private bool _idleSweeperRunning;
 
     public int HostCount
     {
@@ -138,48 +142,80 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
                 return;
             }
 
-            var buffer = new byte[ControlBufferBytes];
+            // Zero-byte reads avoid keeping a 4 KiB buffer pinned for every idle host control socket.
+            byte[]? buffer = null;
             var length = 0;
             var oversized = false;
-            while (true)
+            try
             {
-                var remaining = oversized ? buffer.AsMemory() : buffer.AsMemory(length);
-                var received = await socket.ReceiveAsync(remaining, connection.Lifetime.Token).ConfigureAwait(false);
-                if (received.MessageType == WebSocketMessageType.Close)
+                while (true)
                 {
-                    break;
-                }
+                    if (buffer is null)
+                    {
+                        var peek = await socket.ReceiveAsync(Memory<byte>.Empty, connection.Lifetime.Token).ConfigureAwait(false);
+                        if (peek.MessageType == WebSocketMessageType.Close)
+                        {
+                            break;
+                        }
 
-                if (received.MessageType != WebSocketMessageType.Text)
-                {
+                        if (peek.EndOfMessage)
+                        {
+                            continue;
+                        }
+
+                        buffer = ArrayPool<byte>.Shared.Rent(ControlBufferBytes);
+                    }
+
+                    var offset = oversized ? 0 : length;
+                    var remaining = buffer.AsMemory(offset, ControlBufferBytes - offset);
+                    var received = await socket.ReceiveAsync(remaining, connection.Lifetime.Token).ConfigureAwait(false);
+                    if (received.MessageType == WebSocketMessageType.Close)
+                    {
+                        break;
+                    }
+
+                    if (received.MessageType != WebSocketMessageType.Text)
+                    {
+                        if (received.EndOfMessage)
+                        {
+                            ArrayPool<byte>.Shared.Return(buffer);
+                            buffer = null;
+                            length = 0;
+                            oversized = false;
+                        }
+
+                        continue;
+                    }
+
+                    if (!oversized)
+                    {
+                        length += received.Count;
+                        if (length >= ControlBufferBytes && !received.EndOfMessage)
+                        {
+                            oversized = true;
+                            length = 0;
+                        }
+                    }
+
                     if (received.EndOfMessage)
                     {
+                        if (!oversized && length > 0)
+                        {
+                            HandleHostMessage(connection, buffer.AsSpan(0, length));
+                        }
+
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        buffer = null;
                         length = 0;
                         oversized = false;
                     }
-
-                    continue;
                 }
-
-                if (!oversized)
+            }
+            finally
+            {
+                if (buffer is not null)
                 {
-                    length += received.Count;
-                    if (length >= ControlBufferBytes && !received.EndOfMessage)
-                    {
-                        oversized = true;
-                        length = 0;
-                    }
-                }
-
-                if (received.EndOfMessage)
-                {
-                    if (!oversized && length > 0)
-                    {
-                        HandleHostMessage(connection, buffer.AsSpan(0, length));
-                    }
-
-                    length = 0;
-                    oversized = false;
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
 
@@ -225,15 +261,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
                 return new TunnelRequest(TunnelRequestStatus.HostOffline, null);
             }
 
-            var ofHost = 0;
-            foreach (var existing in _tunnels.Values)
-            {
-                if (existing.HostDeviceId == hostDeviceId)
-                {
-                    ofHost++;
-                }
-            }
-
+            var ofHost = _tunnelCountsByHost.GetValueOrDefault(hostDeviceId);
             if (_tunnels.Count >= options.MaxTunnels || ofHost >= options.MaxTunnelsPerHost)
             {
                 return new TunnelRequest(TunnelRequestStatus.Busy, null);
@@ -241,6 +269,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
 
             tunnel = new Tunnel(Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)), accountId, hostDeviceId, deviceId);
             _tunnels[tunnel.Id] = tunnel;
+            _tunnelCountsByHost[hostDeviceId] = ofHost + 1;
         }
 
         _ = ExpireUnpairedAsync(tunnel, options.PeerWait * 2);
@@ -309,7 +338,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         return RunTunnelAsync(seat, new RelaySocket(socket), cancellationToken);
     }
 
-    internal async Task RunTunnelAsync(TunnelSeat seat, ITunnelEnd end, CancellationToken cancellationToken)
+    internal async Task RunTunnelAsync(TunnelSeat seat, TunnelEnd end, CancellationToken cancellationToken)
     {
         var tunnel = seat.Tunnel;
         bool closed;
@@ -454,7 +483,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         var (toDevice, toHost) = StartPumps(tunnel, host, device);
         if (options.IdleTimeout > TimeSpan.Zero)
         {
-            _ = WatchIdleAsync(tunnel, options.IdleTimeout);
+            EnsureIdleSweeperStarted();
         }
 
         var first = await Task.WhenAny(toDevice, toHost).ConfigureAwait(false);
@@ -466,7 +495,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         tunnel.Done.TrySetResult();
     }
 
-    private (Task<bool> ToDevice, Task<bool> ToHost) StartPumps(Tunnel tunnel, ITunnelEnd host, ITunnelEnd device)
+    private (Task<bool> ToDevice, Task<bool> ToHost) StartPumps(Tunnel tunnel, TunnelEnd host, TunnelEnd device)
     {
         if (host is RelaySocket wsHost && device is RelaySocket wsDevice)
         {
@@ -484,7 +513,7 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("macos")]
-    private (Task<bool> ToDevice, Task<bool> ToHost) StartQuicPumps(Tunnel tunnel, ITunnelEnd host, ITunnelEnd device)
+    private (Task<bool> ToDevice, Task<bool> ToHost) StartQuicPumps(Tunnel tunnel, TunnelEnd host, TunnelEnd device)
     {
         return (host, device) switch
         {
@@ -497,33 +526,68 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
             (QuicTunnelEnd qHost, RelaySocket wsDevice) => (
                 PumpQuicToWsAsync(tunnel, qHost, wsDevice),
                 PumpWsToQuicAsync(tunnel, wsDevice, qHost)),
-            _ => (Task.FromResult(false), Task.FromResult(false)),
+            (RelaySocket wsHost, RelaySocket wsDevice) => (
+                PumpAsync(tunnel, wsHost, wsDevice),
+                PumpAsync(tunnel, wsDevice, wsHost)),
         };
     }
 
     private async Task<bool> PumpAsync(Tunnel tunnel, RelaySocket from, RelaySocket to)
     {
-        var buffer = new byte[ForwardBufferBytes];
         var token = tunnel.Lifetime.Token;
         try
         {
             while (true)
             {
-                var received = await from.Socket.ReceiveAsync(buffer.AsMemory(), token).ConfigureAwait(false);
-                if (received.MessageType == WebSocketMessageType.Close)
+                // Zero-byte read avoids pinning 64 KiB per direction on idle WebSocket tunnels.
+                var peek = await from.Socket.ReceiveAsync(Memory<byte>.Empty, token).ConfigureAwait(false);
+                if (peek.MessageType == WebSocketMessageType.Close)
                 {
                     return true;
                 }
 
-                Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
-                if (!await to.SendAsync(buffer.AsMemory(0, received.Count), received.MessageType, received.EndOfMessage, token).ConfigureAwait(false))
+                if (peek.EndOfMessage)
                 {
-                    return true;
+                    Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
+                    if (!await to.SendAsync(ReadOnlyMemory<byte>.Empty, peek.MessageType, true, token).ConfigureAwait(false))
+                    {
+                        return true;
+                    }
+
+                    continue;
                 }
 
-                if (Interlocked.Add(ref tunnel.PendingBytes, received.Count) >= UsageFlushBytes && !await ReportUsageAsync(tunnel).ConfigureAwait(false))
+                var buffer = ArrayPool<byte>.Shared.Rent(ForwardBufferBytes);
+                try
                 {
-                    await CloseTunnelAsync(tunnel, WebSocketCloseStatus.PolicyViolation, "quota").ConfigureAwait(false);
+                    while (true)
+                    {
+                        var received = await from.Socket.ReceiveAsync(buffer.AsMemory(0, ForwardBufferBytes), token).ConfigureAwait(false);
+                        if (received.MessageType == WebSocketMessageType.Close)
+                        {
+                            return true;
+                        }
+
+                        Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
+                        if (!await to.SendAsync(buffer.AsMemory(0, received.Count), received.MessageType, received.EndOfMessage, token).ConfigureAwait(false))
+                        {
+                            return true;
+                        }
+
+                        if (Interlocked.Add(ref tunnel.PendingBytes, received.Count) >= UsageFlushBytes && !await ReportUsageAsync(tunnel).ConfigureAwait(false))
+                        {
+                            await CloseTunnelAsync(tunnel, WebSocketCloseStatus.PolicyViolation, "quota").ConfigureAwait(false);
+                        }
+
+                        if (received.EndOfMessage)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
         }
@@ -538,13 +602,13 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
     [SupportedOSPlatform("macos")]
     private async Task<bool> PumpQuicToQuicAsync(Tunnel tunnel, QuicTunnelEnd from, QuicTunnelEnd to)
     {
-        var buffer = new byte[ForwardBufferBytes];
+        var buffer = ArrayPool<byte>.Shared.Rent(ForwardBufferBytes);
         var token = tunnel.Lifetime.Token;
         try
         {
             while (true)
             {
-                var read = await from.Stream.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false);
+                var read = await from.Stream.ReadAsync(buffer.AsMemory(0, ForwardBufferBytes), token).ConfigureAwait(false);
                 if (read == 0)
                 {
                     return true;
@@ -566,6 +630,10 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         {
             return false;
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     [SupportedOSPlatform("linux")]
@@ -573,43 +641,74 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
     [SupportedOSPlatform("macos")]
     private async Task<bool> PumpWsToQuicAsync(Tunnel tunnel, RelaySocket from, QuicTunnelEnd to)
     {
-        var buffer = new byte[ForwardBufferBytes];
         using var message = new MemoryStream();
         var token = tunnel.Lifetime.Token;
         try
         {
             while (true)
             {
-                var received = await from.Socket.ReceiveAsync(buffer.AsMemory(), token).ConfigureAwait(false);
-                if (received.MessageType == WebSocketMessageType.Close)
+                var peek = await from.Socket.ReceiveAsync(Memory<byte>.Empty, token).ConfigureAwait(false);
+                if (peek.MessageType == WebSocketMessageType.Close)
                 {
                     return true;
                 }
 
-                Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
-                if (message.Length + received.Count > QuicTunnelEnd.MaxMessageBytes)
+                if (peek.EndOfMessage)
                 {
-                    return false;
-                }
+                    Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
+                    if (!await to.WriteFramedMessageAsync(ReadOnlyMemory<byte>.Empty, token).ConfigureAwait(false))
+                    {
+                        return true;
+                    }
 
-                if (received.Count > 0)
-                {
-                    message.Write(buffer, 0, received.Count);
-                }
-
-                if (!received.EndOfMessage)
-                {
                     continue;
                 }
 
-                var payload = message.GetBuffer().AsMemory(0, (int)message.Length);
+                var buffer = ArrayPool<byte>.Shared.Rent(ForwardBufferBytes);
+                try
+                {
+                    while (true)
+                    {
+                        var received = await from.Socket.ReceiveAsync(buffer.AsMemory(0, ForwardBufferBytes), token).ConfigureAwait(false);
+                        if (received.MessageType == WebSocketMessageType.Close)
+                        {
+                            return true;
+                        }
+
+                        Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
+                        if (message.Length + received.Count > QuicTunnelEnd.MaxMessageBytes)
+                        {
+                            return false;
+                        }
+
+                        if (received.Count > 0)
+                        {
+                            message.Write(buffer, 0, received.Count);
+                        }
+
+                        if (received.EndOfMessage)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                var bytes = (int)message.Length;
+                var payload = bytes > 0 ? message.GetBuffer().AsMemory(0, bytes) : ReadOnlyMemory<byte>.Empty;
                 if (!await to.WriteFramedMessageAsync(payload, token).ConfigureAwait(false))
                 {
                     return true;
                 }
 
-                var bytes = payload.Length;
                 message.SetLength(0);
+                if (message.Capacity > ForwardBufferBytes)
+                {
+                    message.Capacity = 0;
+                }
 
                 if (Interlocked.Add(ref tunnel.PendingBytes, bytes) >= UsageFlushBytes && !await ReportUsageAsync(tunnel).ConfigureAwait(false))
                 {
@@ -633,21 +732,32 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         {
             while (true)
             {
-                var payload = await QuicTunnelEnd.ReadFramedMessageAsync(from.Stream, QuicTunnelEnd.MaxMessageBytes, token).ConfigureAwait(false);
-                if (payload is null)
+                var (rented, length) = await QuicTunnelEnd.ReadFramedMessagePooledAsync(from.Stream, QuicTunnelEnd.MaxMessageBytes, token).ConfigureAwait(false);
+                if (length < 0)
                 {
                     return true;
                 }
 
-                Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
-                if (!await to.SendAsync(payload, WebSocketMessageType.Binary, endOfMessage: true, token).ConfigureAwait(false))
+                try
                 {
-                    return true;
-                }
+                    Volatile.Write(ref tunnel.LastActivity, Environment.TickCount64);
+                    var slice = length > 0 ? rented.AsMemory(0, length) : ReadOnlyMemory<byte>.Empty;
+                    if (!await to.SendAsync(slice, WebSocketMessageType.Binary, endOfMessage: true, token).ConfigureAwait(false))
+                    {
+                        return true;
+                    }
 
-                if (Interlocked.Add(ref tunnel.PendingBytes, payload.Length) >= UsageFlushBytes && !await ReportUsageAsync(tunnel).ConfigureAwait(false))
+                    if (Interlocked.Add(ref tunnel.PendingBytes, length) >= UsageFlushBytes && !await ReportUsageAsync(tunnel).ConfigureAwait(false))
+                    {
+                        await CloseTunnelAsync(tunnel, WebSocketCloseStatus.PolicyViolation, "quota").ConfigureAwait(false);
+                    }
+                }
+                finally
                 {
-                    await CloseTunnelAsync(tunnel, WebSocketCloseStatus.PolicyViolation, "quota").ConfigureAwait(false);
+                    if (rented is not null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
                 }
             }
         }
@@ -678,30 +788,86 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
         return options.MonthlyBytesLimit <= 0 || total < options.MonthlyBytesLimit;
     }
 
-    private async Task WatchIdleAsync(Tunnel tunnel, TimeSpan idle)
+    private void EnsureIdleSweeperStarted()
+    {
+        lock (_gate)
+        {
+            if (_idleSweeperRunning || _shutdown.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _idleSweeperRunning = true;
+            _ = RunIdleSweeperAsync(options.IdleTimeout);
+        }
+    }
+
+    private async Task RunIdleSweeperAsync(TimeSpan idle)
     {
         var period = TimeSpan.FromMilliseconds(Math.Clamp(idle.TotalMilliseconds / 4, 20, 5000));
+        var idleMs = (long)idle.TotalMilliseconds;
+        var cleared = false;
+        using var timer = new PeriodicTimer(period);
         try
         {
-            while (true)
+            while (await timer.WaitForNextTickAsync(_shutdown.Token).ConfigureAwait(false))
             {
-                await Task.Delay(period, tunnel.Lifetime.Token).ConfigureAwait(false);
-                if (Environment.TickCount64 - Volatile.Read(ref tunnel.LastActivity) >= idle.TotalMilliseconds)
+                List<Tunnel>? expired = null;
+                var now = Environment.TickCount64;
+                lock (_gate)
                 {
-                    await CloseTunnelAsync(tunnel, WebSocketCloseStatus.EndpointUnavailable, "idle").ConfigureAwait(false);
-                    return;
+                    var anyPaired = false;
+                    foreach (var tunnel in _tunnels.Values)
+                    {
+                        if (!tunnel.Paired || tunnel.Closed)
+                        {
+                            continue;
+                        }
+
+                        anyPaired = true;
+                        if (now - Volatile.Read(ref tunnel.LastActivity) >= idleMs)
+                        {
+                            expired ??= [];
+                            expired.Add(tunnel);
+                        }
+                    }
+
+                    if (!anyPaired)
+                    {
+                        _idleSweeperRunning = false;
+                        cleared = true;
+                        return;
+                    }
+                }
+
+                if (expired is not null)
+                {
+                    foreach (var tunnel in expired)
+                    {
+                        _ = CloseTunnelAsync(tunnel, WebSocketCloseStatus.EndpointUnavailable, "idle");
+                    }
                 }
             }
         }
         catch (OperationCanceledException)
         {
         }
+        finally
+        {
+            if (!cleared)
+            {
+                lock (_gate)
+                {
+                    _idleSweeperRunning = false;
+                }
+            }
+        }
     }
 
     private async Task CloseTunnelAsync(Tunnel tunnel, WebSocketCloseStatus status, string reason)
     {
-        ITunnelEnd? host;
-        ITunnelEnd? device;
+        TunnelEnd? host;
+        TunnelEnd? device;
         bool paired;
         lock (_gate)
         {
@@ -711,7 +877,21 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
             }
 
             tunnel.Closed = true;
-            _tunnels.Remove(tunnel.Id);
+            if (_tunnels.Remove(tunnel.Id))
+            {
+                if (_tunnelCountsByHost.TryGetValue(tunnel.HostDeviceId, out var count))
+                {
+                    if (count <= 1)
+                    {
+                        _tunnelCountsByHost.Remove(tunnel.HostDeviceId);
+                    }
+                    else
+                    {
+                        _tunnelCountsByHost[tunnel.HostDeviceId] = count - 1;
+                    }
+                }
+            }
+
             host = tunnel.Host;
             device = tunnel.Device;
             paired = tunnel.Paired;
@@ -736,6 +916,12 @@ public sealed class RelayHub(RelayOptions options, IRelayUsage usage)
             tunnel.Lifetime.Cancel();
             tunnel.Done.TrySetResult();
         }
+    }
+
+    public void Dispose()
+    {
+        _shutdown.Cancel();
+        _shutdown.Dispose();
     }
 
     private static bool IsConnectionEnd(Exception e)
