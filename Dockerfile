@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Single NativeAOT binary + minimal Alpine runtime (~26 MB total image).
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0-alpine AS build
 ARG VERSION=1.0.0
 RUN apk add --no-cache clang build-base zlib-dev
 WORKDIR /src
@@ -24,7 +24,7 @@ RUN dotnet publish src/Octopus.Relay \
     -p:Version=${VERSION} \
     -o /app
 
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-alpine
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-alpine
 WORKDIR /app
 COPY --from=build /app/octopus-relay ./octopus-relay
 RUN mkdir -p /data && chown $APP_UID:$APP_UID /data
